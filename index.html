@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Ludo with Friends</title>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.16.1/dist/mqtt.min.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&family=Nunito:wght@400;700;800&display=swap" rel="stylesheet">
 <style>
@@ -100,9 +100,9 @@ const TRACK=[];
 const seg=(x,y,dx,dy,n)=>{for(let k=0;k<n;k++)TRACK.push([x+dx*k,y+dy*k])};
 seg(1,6,1,0,5);seg(6,5,0,-1,6);seg(7,0,1,0,2);seg(8,1,0,1,5);seg(9,6,1,0,6);seg(14,7,0,1,2);
 seg(13,8,-1,0,5);seg(8,9,0,1,6);seg(7,14,-1,0,2);seg(6,13,0,-1,5);seg(5,8,-1,0,6);seg(0,7,0,-1,2);
-const PREFIX='ludofriends-v1-',PEER_OPTS=window.LUDO_PEER_OPTS||{debug:0};
+const BROKERS=window.LUDO_BROKERS||['wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt'];
 const rnd=n=>Math.floor(Math.random()*n),sleep=ms=>new Promise(r=>setTimeout(r,ms)),clone=o=>JSON.parse(JSON.stringify(o));
-let S=null,me='',rq=Promise.resolve(),peer=null,conn=null,conns=[],isHost=false,hostKey='',retryT=null,denied=false,wake=null;
+let S=null,me='',rq=Promise.resolve(),mq=null,isHost=false,hostKey='',wake=null;
 try{me=localStorage.getItem('ludo.me')||''}catch(e){}
 if(!me){me='u'+Math.random().toString(36).slice(2,10)+Date.now().toString(36);try{localStorage.setItem('ludo.me',me)}catch(e){}}
 const BASE_ME=me;let joinTries=0;
@@ -167,8 +167,8 @@ function best(c,d,mv){let bi=mv[0],bs=-1e9;
 function commit(){S.v++;
   if(S.mode!=='online'){try{localStorage.setItem('ludo.local',JSON.stringify(S))}catch(e){}return}
   const msg={t:'state',s:clone(S)};
-  if(isHost){bcast(msg);saveHost()}else if(conn&&conn.open){try{conn.send(msg)}catch(e){toast('Could not send your move — reconnecting…')}}
-  else toast('Not connected to the host — reconnecting…')}
+  if(isHost){bcast(msg);saveHost()}else if(mq){msg.uid=me;pub('h',msg);if(!mq.connected)toast('Connection dropped — your move will send when it reconnects')}
+  else toast('Not connected — rejoin the game from the menu')}
 function kick(){
   if(isHost&&S.mode==='online'&&S.status==='play'&&!moving&&!rolling){const s=seat();
     if(s&&s.uid&&s.uid!==me&&s.kind==='cpu'&&connected(s.uid)&&S.phase==='roll'){s.kind='human';toast(`${s.name||'Friend'} is back in control`);commit()}
@@ -347,22 +347,22 @@ function showMenu(focusJoin){
   $('#bCpu').onclick=()=>startLocal('cpu',nPlayers);
   $('#bLocal').onclick=()=>startLocal('local',Math.max(2,nPlayers));
   $('#bCreate').onclick=()=>createOnline(nPlayers,$('#fill').checked);
-  if(saved&&saved.code&&saved.key&&!(inOnline&&S.code===saved.code)){const b=$('#bRejoin');b.hidden=false;b.textContent=`Rejoin ${saved.from?saved.from+'\'s':'your last'} game`;b.onclick=()=>join(saved.code,saved.key,saved.from)}
+  if(saved&&saved.code&&saved.key&&!(inOnline&&S.code===saved.code)){const b=$('#bRejoin');b.hidden=false;b.textContent=`Rejoin ${saved.from?saved.from+'\'s':'your last'} game`;b.onclick=()=>join(saved.code,saved.key,saved.from,saved.b)}
   if(hosted&&hosted.S&&hosted.S.status!=='over'&&!(inOnline&&isHost)){const b=$('#bResume');b.hidden=false;b.textContent='Reopen the game you were hosting';b.onclick=()=>resumeHost(hosted)}
   if($('#bBack'))$('#bBack').onclick=hideOv;
   if($('#bLeave'))$('#bLeave').onclick=()=>{leaveOnline(true);startLocal('cpu',4,true);showMenu()};
 }
-function showInvite(code,key,from){
+function showInvite(code,key,from,b){
   showOv('invite',`<h2 id="ih"></h2><p>Type your name and tap Join. That's it.</p>
   <div class="grid"><input class="txt" id="nameIn" maxlength="16" placeholder="Your name" autocomplete="nickname" aria-label="Your name">
   <button class="pri" id="bJ" style="min-height:56px;font-size:19px">Join game</button><div class="err" id="err"></div>
   <button id="bSolo">No thanks, play on my own</button></div>`);
   $('#ih').textContent=from?`${from} invited you to play Ludo`:'You\'re invited to play Ludo';
   try{$('#nameIn').value=localStorage.getItem('ludo.name')||''}catch(e){}
-  const go=()=>join(code,key,from);$('#bJ').onclick=go;$('#nameIn').onkeydown=e=>{if(e.key==='Enter')go()};
+  const go=()=>join(code,key,from,b);$('#bJ').onclick=go;$('#nameIn').onkeydown=e=>{if(e.key==='Enter')go()};
   $('#bSolo').onclick=()=>{history.replaceState(null,'',location.pathname);showMenu()};
 }
-const inviteUrl=()=>{const h=S.seats.find(x=>x.uid===S.host);return`${location.origin}${location.pathname}?join=${S.code}&k=${hostKey}&from=${encodeURIComponent((h&&h.name)||'')}`};
+const inviteUrl=()=>{const h=S.seats.find(x=>x.uid===S.host);return`${location.origin}${location.pathname}?join=${S.code}&k=${hostKey}&b=${brokerIx}&from=${encodeURIComponent((h&&h.name)||'')}`};
 function showLobby(){
   const host=S.host===me;
   showOv('lobby',`<h2>${host?'Invite your friends':'You\'re in!'}</h2>
@@ -394,92 +394,95 @@ function startLocal(mode,n,quiet){leaveOnline();me=BASE_ME;lastCfg={mode,n};
   S=newState(mode,SETS[n].map((c,k)=>({color:c,kind:mode==='cpu'&&k>0?'cpu':'human'})));cpuV=-1;rolling=moving=false;
   if(!quiet)hideOv();commit();kick()}
 
-/* ---------- online: peer-to-peer, the host's phone runs the game ---------- */
-const connected=uid=>conns.some(c=>c.uid===uid&&c.open);
-function bcast(msg,except){conns.forEach(c=>{if(c!==except&&c.open)try{c.send(msg)}catch(e){}})}
-function saveHost(){try{localStorage.setItem('ludo.host',JSON.stringify({S,key:hostKey}))}catch(e){}}
+/* ---------- online: phones talk through a public relay (MQTT over secure websockets); the host's phone runs the game ---------- */
+const seen={};let lastHost=0,hostWarned=false,pingT=null,topic='',brokerIx=0,mqName='',mqFrom='';
+const connected=uid=>uid===me||Date.now()-(seen[uid]||0)<25000;
+function pub(sub,msg,retain){if(!mq)return;try{mq.publish(`${topic}/${sub}`,JSON.stringify(msg),{qos:1,retain:!!retain})}catch(e){}}
+function bcast(msg){pub('c',msg,msg.t==='state')}
+function saveHost(){try{localStorage.setItem('ludo.host',JSON.stringify({S,key:hostKey,b:brokerIx}))}catch(e){}}
 function readName(){const v=($('#nameIn')?$('#nameIn').value:'').trim().slice(0,16);if(!v){err('Type your name first.');$('#nameIn')&&$('#nameIn').focus();return null}
   try{localStorage.setItem('ludo.name',v)}catch(e){}return v}
-function netErr(e){const t=e&&e.type;
-  if(e&&e.message==='nolib')return'The online part could not load. Check your internet connection and reload.';
-  if(t==='browser-incompatible')return'This browser can\'t do online play. Try Chrome or Safari.';
-  if(t==='network'||t==='server-error'||t==='socket-error'||(e&&e.message==='timeout'))return'Could not reach the game server. Check your internet connection and try again.';
-  return'Something went wrong connecting. Try again.'}
-function openPeer(id){return new Promise((res,rej)=>{if(!window.Peer)return rej(new Error('nolib'));
-  let p;try{p=id?new Peer(id,PEER_OPTS):new Peer(PEER_OPTS)}catch(e){return rej(e)}
-  const t=setTimeout(()=>{try{p.destroy()}catch(e){}rej(new Error('timeout'))},12000);
-  const onErr=e=>{clearTimeout(t);try{p.destroy()}catch(x){}rej(e)};
-  p.on('open',()=>{clearTimeout(t);p.off('error',onErr);res(p)});p.on('error',onErr)})}
+const NETERR='Could not reach the game server. Check your internet connection and try again.';
+function mqOpen(ix,will){return new Promise((res,rej)=>{if(!window.mqtt)return rej(new Error('The online part could not load. Check your internet connection and reload.'));
+  let c;try{c=mqtt.connect(BROKERS[ix],{clientId:'ludo_'+me.slice(0,12)+'_'+Math.random().toString(36).slice(2,8),clean:true,keepalive:20,connectTimeout:8000,reconnectPeriod:2000,will})}catch(e){return rej(e)}
+  const t=setTimeout(()=>{try{c.end(true)}catch(e){}rej(new Error(NETERR))},9000);
+  c.once('connect',()=>{clearTimeout(t);res(c)})})}
+async function mqStart(fixedIx,will){
+  const order=fixedIx!=null?[fixedIx]:BROKERS.map((_,k)=>k);let last;
+  for(const ix of order){try{const c=await mqOpen(ix,will);brokerIx=ix;return c}catch(e){last=e}}
+  throw last||new Error(NETERR)}
 async function keepAwake(){try{if(navigator.wakeLock&&!wake&&S&&S.mode==='online'&&document.visibilityState==='visible'){wake=await navigator.wakeLock.request('screen');wake.addEventListener('release',()=>{wake=null})}}catch(e){}}
-document.addEventListener('visibilitychange',()=>{keepAwake();if(document.visibilityState==='visible'&&peer&&!peer.destroyed&&peer.disconnected){try{peer.reconnect()}catch(e){}}});
-function leaveOnline(forget){clearTimeout(retryT);retryT=null;denied=false;
-  try{conn&&conn.close()}catch(e){}try{peer&&peer.destroy()}catch(e){}
-  peer=null;conn=null;conns=[];isHost=false;try{wake&&wake.release()}catch(e){}wake=null;
+document.addEventListener('visibilitychange',()=>{keepAwake();if(document.visibilityState==='visible'&&mq&&!mq.connected){try{mq.reconnect()}catch(e){}}});
+function leaveOnline(forget){clearInterval(pingT);pingT=null;
+  if(mq){const c=mq;mq=null;try{if(isHost&&forget)c.publish(`${topic}/c`,'',{qos:1,retain:true});c.end(false)}catch(e){}}
+  isHost=false;try{wake&&wake.release()}catch(e){}wake=null;
   if(forget)try{localStorage.removeItem('ludo.host');localStorage.removeItem('ludo.join')}catch(e){}}
 async function createOnline(n,fill){me=BASE_ME;
   const name=readName();if(!name)return;
-  const key=Array.from({length:10},()=>'abcdefghijkmnpqrstuvwxyz23456789'[rnd(32)]).join('');
+  const key=Array.from({length:12},()=>'abcdefghijkmnpqrstuvwxyz23456789'[rnd(32)]).join('');
+  const code=Array.from({length:5},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[rnd(24)]).join('');
   err('Setting up your game…');leaveOnline();
-  let code,p=null;
-  for(let k=0;k<4&&!p;k++){code=Array.from({length:5},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[rnd(24)]).join('');
-    try{p=await openPeer(PREFIX+code)}catch(e){if(!(e&&e.type==='unavailable-id'))return err(netErr(e))}}
-  if(!p)return err('Could not create a game. Try again.');
   const st=newState('online',SETS[n].map((c,k)=>({color:c,kind:'human',uid:k===0?me:null,name:k===0?name:''})));
   Object.assign(st,{status:'lobby',code,fill,host:me});
-  hostUp(p,st,key);
+  try{await hostUp(st,key,null)}catch(e){err(e.message||NETERR)}
 }
-async function resumeHost(h){me=BASE_ME;err('Reopening your game… (this can take up to a minute)');leaveOnline();
-  for(let k=0;k<12;k++){try{const p=await openPeer(PREFIX+h.S.code);h.S.v++;hostUp(p,h.S,h.key||h.pass);return}
-    catch(e){if(!(e&&e.type==='unavailable-id'))return err(netErr(e));await sleep(5000)}}
-  err('Could not reopen that game. Create a new one instead.')}
-function hostUp(p,st,key){peer=p;isHost=true;hostKey=key;conns=[];S=st;cpuV=-1;rolling=moving=false;$('#toks').dataset.k='';
-  peer.on('connection',c=>{c.on('data',m=>hostRecv(c,m));c.on('close',()=>hostDrop(c));c.on('error',()=>hostDrop(c))});
-  peer.on('disconnected',()=>{setTimeout(()=>{try{if(peer&&peer.disconnected&&!peer.destroyed)peer.reconnect()}catch(e){}},1500)});
-  peer.on('error',e=>{if(e&&(e.type==='network'||e.type==='server-error'||e.type==='socket-error'))toast('Game server connection dropped — retrying…')});
-  saveHost();keepAwake();render();if(S.status==='lobby')showLobby();else{hideOv();kick()}}
-function hostRecv(c,m){if(!m||typeof m!=='object'||!S||!isHost)return;
+async function resumeHost(h){me=BASE_ME;err('Reopening your game…');leaveOnline();
+  try{h.S.v++;await hostUp(h.S,h.key||h.pass,h.b!=null?h.b:null)}catch(e){err(e.message||NETERR)}}
+async function hostUp(st,key,ix){
+  topic=`ludofriends/v2/${st.code}${key}`;
+  const c=await mqStart(ix,{topic:`ludofriends/v2/${st.code}${key}/c`,payload:JSON.stringify({t:'hostgone'}),qos:1,retain:false});
+  mq=c;isHost=true;hostKey=key;S=st;cpuV=-1;rolling=moving=false;$('#toks').dataset.k='';
+  S.seats.forEach(x=>{if(x.uid&&x.uid!==me)seen[x.uid]=Date.now()});
+  c.on('message',(tp,buf)=>{let m;try{m=JSON.parse(buf.toString())}catch(e){return}hostRecv(m)});
+  c.on('connect',()=>{c.subscribe(`${topic}/h`,{qos:1});bcast({t:'state',s:clone(S)})});
+  c.on('offline',()=>toast('Connection dropped — reconnecting…'));
+  c.subscribe(`${topic}/h`,{qos:1});
+  const was={};
+  clearInterval(pingT);pingT=setInterval(()=>{if(!mq||!isHost||!S)return;pub('c',{t:'hping'});
+    for(const x of S.seats){if(!x.uid||x.uid===me)continue;const on=connected(x.uid);if(was[x.uid]&&!on)hostLost(x);was[x.uid]=on}},5000);
+  commit();keepAwake();render();if(S.status==='lobby')showLobby();else{hideOv();kick()}}
+function hostLost(x){if(!S||!isHost)return;
+  if(S.status==='lobby'){toast(`${x.name||'Someone'} left`);x.uid=null;x.name='';commit();showLobby()}
+  else if(S.status==='play')kick()}
+function hostRecv(m){if(!m||typeof m!=='object'||!S||!isHost)return;
+  const uid=String(m.uid||'').slice(0,40);if(!uid)return;
+  if(m.t==='bye'){seen[uid]=0;const x=S.seats.find(y=>y.uid===uid);if(x)hostLost(x);return}
+  seen[uid]=Date.now();
   if(m.t==='hello'){
-    if(String(m.key||'')!==hostKey){try{c.send({t:'denied',why:'This invite link doesn\'t work any more. Ask for a new one.'})}catch(e){}setTimeout(()=>{try{c.close()}catch(e){}},500);return}
-    const uid=String(m.uid||'').slice(0,40),name=String(m.name||'Friend').slice(0,16);if(!uid)return;
-    c.uid=uid;let s=S.seats.find(x=>x.uid===uid);
-    if(!s&&S.status==='lobby'){s=S.seats.find(x=>!x.uid);if(!s){try{c.send({t:'denied',why:'Sorry, that game is already full.'})}catch(e){}setTimeout(()=>{try{c.close()}catch(e){}},500);return}
-      s.uid=uid;s.kind='human'}
-    conns.filter(x=>x.uid===uid&&x!==c).forEach(x=>{try{x.close()}catch(e){}});conns=conns.filter(x=>x.uid!==uid);conns.push(c);
-    if(S.status==='lobby'){if(s)s.name=name;commit();showLobby();toast(`${name} joined`)}
-    else{try{c.send({t:'state',s:clone(S)})}catch(e){}if(s)toast(`${name} reconnected`);kick()}
+    const name=String(m.name||'Friend').slice(0,16);let s=S.seats.find(x=>x.uid===uid);
+    if(!s&&S.status==='lobby'){s=S.seats.find(x=>!x.uid);if(!s){pub('c',{t:'denied',uid,why:'Sorry, that game is already full.'});return}s.uid=uid;s.kind='human';toast(`${name} joined`)}
+    if(S.status==='lobby'){if(s)s.name=name;commit();showLobby()}
+    else{bcast({t:'state',s:clone(S)});if(s)toast(`${name} is connected`);kick()}
     return}
-  if(m.t==='state'&&m.s&&c.uid){const d=m.s;
+  if(m.t==='state'&&m.s){const d=m.s;
     if(typeof d.v!=='number'||d.v<=S.v||d.code!==S.code)return;
-    const cur=S.seats[S.turn];if(!cur||cur.uid!==c.uid||cur.kind!=='human')return;
-    bcast({t:'state',s:d},c);rq=rq.then(()=>apply(clone(d))).then(saveHost)}}
-function hostDrop(c){if(!conns.includes(c))return;conns=conns.filter(x=>x!==c);if(!S||!isHost)return;
-  const s=S.seats.find(x=>x.uid===c.uid);
-  if(S.status==='lobby'&&s){toast(`${s.name||'Someone'} left`);s.uid=null;s.name='';commit();showLobby()}
-  else if(s&&S.status==='play'){setTimeout(()=>{if(!connected(s.uid))kick()},4000)}}
-async function join(code,key,from){
+    const cur=S.seats[S.turn];if(!cur||cur.uid!==uid||cur.kind!=='human')return;
+    bcast({t:'state',s:d});rq=rq.then(()=>apply(clone(d))).then(saveHost)}}
+async function join(code,key,from,b){
   const name=readName();if(!name)return;
   code=String(code||'').toUpperCase();key=String(key||'');
   if(!/^[A-Z]{5}$/.test(code)||!key)return err('This invite link looks broken. Ask your friend to send it again.');
-  err('Joining…');leaveOnline();me=BASE_ME+'g';joinTries=0;
-  let p;try{p=await openPeer()}catch(e){return err(netErr(e))}
-  peer=p;isHost=false;
-  peer.on('error',e=>{if(e&&e.type==='peer-unavailable'){if(S&&S.mode==='online'&&S.code===code)retry(code,key,name,from);else{err(`Couldn't find the game. ${from||'Your friend'} needs to have it open on their phone — ask them to check, then try again.`);leaveOnline()}}});
-  peer.on('disconnected',()=>{setTimeout(()=>{try{if(peer&&peer.disconnected&&!peer.destroyed)peer.reconnect()}catch(e){}},1500)});
-  connectTo(code,key,name,from);
+  err('Joining…');leaveOnline();me=BASE_ME+'g';mqName=name;mqFrom=from||'';
+  topic=`ludofriends/v2/${code}${key}`;
+  const ix=Number.isInteger(+b)&&BROKERS[+b]?+b:0;
+  let c;try{c=await mqStart(ix,{topic:`${topic}/h`,payload:JSON.stringify({t:'bye',uid:me}),qos:1,retain:false})}catch(e){return err(e.message||NETERR)}
+  mq=c;isHost=false;lastHost=Date.now();hostWarned=false;let got=false;
+  c.on('message',(tp,buf,pk)=>{const txt=buf.toString();if(!txt)return;let m;try{m=JSON.parse(txt)}catch(e){return}
+    if(!(pk&&pk.retain))lastHost=Date.now();
+    if(m.t==='hostgone'){toast(`${from||'The host'} lost connection. Waiting for them to come back…`);return}
+    if(m.t==='denied'){if(m.uid===me){err(m.why);toast(m.why);try{localStorage.removeItem('ludo.join')}catch(e){}leaveOnline()}return}
+    if(m.t==='state'&&m.s&&m.s.code===code){if(!got){got=true;err('')}rq=rq.then(()=>apply(clone(m.s)))}});
+  const hello=()=>pub('h',{t:'hello',uid:me,name});
+  c.on('connect',()=>{c.subscribe(`${topic}/c`,{qos:1},hello)});
+  c.on('offline',()=>{if(S&&S.mode==='online')toast('Connection dropped — reconnecting…')});
+  c.subscribe(`${topic}/c`,{qos:1},hello);
+  try{localStorage.setItem('ludo.join',JSON.stringify({code,key,from,b:ix}))}catch(e){}
+  clearInterval(pingT);pingT=setInterval(()=>{if(!mq)return;pub('h',{t:'ping',uid:me});
+    if(Date.now()-lastHost>20000&&!hostWarned){hostWarned=true;err(`Can't hear from ${from||'the host'} right now. Make sure they have the game open on their screen.`);toast(`Can't hear from ${from||'the host'} — their screen may be off.`)}
+    if(Date.now()-lastHost<20000&&hostWarned){hostWarned=false;err('')}},6000);
+  setTimeout(()=>{if(!got&&mq===c&&!hostWarned)err(`Can't find ${from||'your friend'}'s game. Make sure they have it open on their screen (not locked), then tap Join again.`)},12000);
+  keepAwake();
 }
-let tries=0;
-function connectTo(code,key,name,from){if(!peer)return;
-  const c=peer.connect(PREFIX+code,{reliable:true});conn=c;let opened=false;
-  const t=setTimeout(()=>{if(!opened&&conn===c){if(S&&S.mode==='online'&&S.code===code)retry(code,key,name,from);else if(++joinTries<3){err('Still trying to connect…');connectTo(code,key,name,from)}else err(`Couldn't reach ${from||'your friend'}'s game. Make sure they have it open on their screen, then try again.`)}},10000);
-  c.on('open',()=>{opened=true;clearTimeout(t);tries=0;c.send({t:'hello',uid:me,name,key});
-    try{localStorage.setItem('ludo.join',JSON.stringify({code,key,from}))}catch(e){}keepAwake()});
-  c.on('data',m=>{if(!m||conn!==c)return;
-    if(m.t==='denied'){denied=true;err(m.why);toast(m.why);try{localStorage.removeItem('ludo.join')}catch(e){}return}
-    if(m.t==='state'&&m.s)rq=rq.then(()=>apply(clone(m.s)))});
-  c.on('close',()=>{if(conn!==c||denied)return;if(S&&S.mode==='online')toast('Lost connection to the host — reconnecting…');retry(code,key,name,from)});
-}
-function retry(code,key,name,from){clearTimeout(retryT);if(++tries>40){toast('Could not reconnect. The host may have left the game.');return}
-  retryT=setTimeout(()=>{if(!peer||peer.destroyed)return;try{if(peer.disconnected)peer.reconnect()}catch(e){}connectTo(code,key,name,from)},3000)}
 async function apply(d){
   if(!d||!d.seats)return;
   if(!S||S.mode!=='online'||S.code!==d.code){S=d;cpuV=-1;rolling=moving=false;if(['menu','invite'].includes($('#ov').dataset.v))hideOv();$('#toks').dataset.k=''}
@@ -517,8 +520,8 @@ try{const L=JSON.parse(localStorage.getItem('ludo.local')||'null');if(L&&L.seats
 if(S){S.dry=S.dry||{};S.lastRoll=S.lastRoll||{};S.diceMode=S.diceMode||'fair'}
 if(!S)S=newState('cpu',SETS[4].map((c,k)=>({color:c,kind:k?'cpu':'human'})));
 S.host=me;render();
-const Q=new URLSearchParams(location.search),qj=(Q.get('join')||'').toUpperCase().replace(/[^A-Z]/g,'').slice(0,5),qk=(Q.get('k')||'').replace(/[^a-z0-9]/g,'').slice(0,20),qf=(Q.get('from')||'').slice(0,16);
-if(qj)showInvite(qj,qk,qf);else if(!resumed)showMenu();else kick();
+const Q=new URLSearchParams(location.search),qj=(Q.get('join')||'').toUpperCase().replace(/[^A-Z]/g,'').slice(0,5),qk=(Q.get('k')||'').replace(/[^a-z0-9]/g,'').slice(0,20),qf=(Q.get('from')||'').slice(0,16),qb=Q.get('b');
+if(qj)showInvite(qj,qk,qf,qb);else if(!resumed)showMenu();else kick();
 }
 </script>
 </body></html>
