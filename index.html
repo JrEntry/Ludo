@@ -105,6 +105,7 @@ const rnd=n=>Math.floor(Math.random()*n),sleep=ms=>new Promise(r=>setTimeout(r,m
 let S=null,me='',rq=Promise.resolve(),peer=null,conn=null,conns=[],isHost=false,hostKey='',retryT=null,denied=false,wake=null;
 try{me=localStorage.getItem('ludo.me')||''}catch(e){}
 if(!me){me='u'+Math.random().toString(36).slice(2,10)+Date.now().toString(36);try{localStorage.setItem('ludo.me',me)}catch(e){}}
+const BASE_ME=me;let joinTries=0;
 let rolling=false,moving=false,cpuV=-1,tokEls={},nPlayers=4,lastCfg={mode:'cpu',n:4},diceMode='lively';
 try{diceMode=localStorage.getItem('ludo.dice')||'lively'}catch(e){}
 
@@ -389,7 +390,7 @@ function showWin(){SFX.win();
   $('#bMenu').onclick=showMenu;
 }
 
-function startLocal(mode,n,quiet){leaveOnline();lastCfg={mode,n};
+function startLocal(mode,n,quiet){leaveOnline();me=BASE_ME;lastCfg={mode,n};
   S=newState(mode,SETS[n].map((c,k)=>({color:c,kind:mode==='cpu'&&k>0?'cpu':'human'})));cpuV=-1;rolling=moving=false;
   if(!quiet)hideOv();commit();kick()}
 
@@ -410,12 +411,12 @@ function openPeer(id){return new Promise((res,rej)=>{if(!window.Peer)return rej(
   const onErr=e=>{clearTimeout(t);try{p.destroy()}catch(x){}rej(e)};
   p.on('open',()=>{clearTimeout(t);p.off('error',onErr);res(p)});p.on('error',onErr)})}
 async function keepAwake(){try{if(navigator.wakeLock&&!wake&&S&&S.mode==='online'&&document.visibilityState==='visible'){wake=await navigator.wakeLock.request('screen');wake.addEventListener('release',()=>{wake=null})}}catch(e){}}
-document.addEventListener('visibilitychange',keepAwake);
+document.addEventListener('visibilitychange',()=>{keepAwake();if(document.visibilityState==='visible'&&peer&&!peer.destroyed&&peer.disconnected){try{peer.reconnect()}catch(e){}}});
 function leaveOnline(forget){clearTimeout(retryT);retryT=null;denied=false;
   try{conn&&conn.close()}catch(e){}try{peer&&peer.destroy()}catch(e){}
   peer=null;conn=null;conns=[];isHost=false;try{wake&&wake.release()}catch(e){}wake=null;
   if(forget)try{localStorage.removeItem('ludo.host');localStorage.removeItem('ludo.join')}catch(e){}}
-async function createOnline(n,fill){
+async function createOnline(n,fill){me=BASE_ME;
   const name=readName();if(!name)return;
   const key=Array.from({length:10},()=>'abcdefghijkmnpqrstuvwxyz23456789'[rnd(32)]).join('');
   err('Setting up your game…');leaveOnline();
@@ -427,7 +428,7 @@ async function createOnline(n,fill){
   Object.assign(st,{status:'lobby',code,fill,host:me});
   hostUp(p,st,key);
 }
-async function resumeHost(h){err('Reopening your game… (this can take up to a minute)');leaveOnline();
+async function resumeHost(h){me=BASE_ME;err('Reopening your game… (this can take up to a minute)');leaveOnline();
   for(let k=0;k<12;k++){try{const p=await openPeer(PREFIX+h.S.code);h.S.v++;hostUp(p,h.S,h.key||h.pass);return}
     catch(e){if(!(e&&e.type==='unavailable-id'))return err(netErr(e));await sleep(5000)}}
   err('Could not reopen that game. Create a new one instead.')}
@@ -459,7 +460,7 @@ async function join(code,key,from){
   const name=readName();if(!name)return;
   code=String(code||'').toUpperCase();key=String(key||'');
   if(!/^[A-Z]{5}$/.test(code)||!key)return err('This invite link looks broken. Ask your friend to send it again.');
-  err('Joining…');leaveOnline();
+  err('Joining…');leaveOnline();me=BASE_ME+'g';joinTries=0;
   let p;try{p=await openPeer()}catch(e){return err(netErr(e))}
   peer=p;isHost=false;
   peer.on('error',e=>{if(e&&e.type==='peer-unavailable'){if(S&&S.mode==='online'&&S.code===code)retry(code,key,name,from);else{err(`Couldn't find the game. ${from||'Your friend'} needs to have it open on their phone — ask them to check, then try again.`);leaveOnline()}}});
@@ -469,7 +470,7 @@ async function join(code,key,from){
 let tries=0;
 function connectTo(code,key,name,from){if(!peer)return;
   const c=peer.connect(PREFIX+code,{reliable:true});conn=c;let opened=false;
-  const t=setTimeout(()=>{if(!opened&&conn===c){if(S&&S.mode==='online'&&S.code===code)retry(code,key,name,from);else err(`Couldn't reach ${from||'your friend'}'s game. Make sure they have it open, then try again.`)}},12000);
+  const t=setTimeout(()=>{if(!opened&&conn===c){if(S&&S.mode==='online'&&S.code===code)retry(code,key,name,from);else if(++joinTries<3){err('Still trying to connect…');connectTo(code,key,name,from)}else err(`Couldn't reach ${from||'your friend'}'s game. Make sure they have it open on their screen, then try again.`)}},10000);
   c.on('open',()=>{opened=true;clearTimeout(t);tries=0;c.send({t:'hello',uid:me,name,key});
     try{localStorage.setItem('ludo.join',JSON.stringify({code,key,from}))}catch(e){}keepAwake()});
   c.on('data',m=>{if(!m||conn!==c)return;
